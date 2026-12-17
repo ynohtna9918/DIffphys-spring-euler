@@ -1,7 +1,7 @@
 """One-figure overview of the project for the README: every number is measured live.
 
 Run from the repo root:  python -m scripts.plot_overview
-Writes figures/overview.png (about 40 s on a laptop CPU).
+Writes figures/overview.png.
 """
 from pathlib import Path
 
@@ -88,11 +88,12 @@ def panel_warp(ax):
     def chain():
         return make_chain(5, k_d=5.0, drag=0.5, gravity=G)
     xs_n, vs_n, _ = simulate(chain(), DT, 2000, step_semi_implicit_euler)
-    xs_w, vs_w, _ = simulate_warp(chain(), DT, 2000, "cpu")
+    device = "cuda:0" if wp.get_cuda_device_count() > 0 else "cpu"
+    xs_w, vs_w, _ = simulate_warp(chain(), DT, 2000, device)
     t = np.arange(2001) * DT
     ax.plot(t, xs_n[:, -1, 1], color=SERIES[0], linewidth=2, label="NumPy (reference)")
     ax.plot(t[::80], xs_w[::80, -1, 1], "o", color=SERIES[1], markersize=6,
-            markeredgecolor="white", markeredgewidth=1, label="Warp kernels")
+            markeredgecolor="white", markeredgewidth=1, label=f"Warp ({device})")
     dx, dv = np.abs(xs_w - xs_n).max(), np.abs(vs_w - vs_n).max()
     dx_text = "0 (bit-identical)" if dx == 0 else f"{dx:.1e} m"
     ax.text(0.97, 0.95, f"max |Δx| = {dx_text}\nmax |Δv| = {dv:.1e} m/s",
@@ -104,7 +105,8 @@ def panel_warp(ax):
 
 def panel_gradients(ax):
     """(d) Autodiff gradients vs central finite differences, best eps per parameter."""
-    report = gradcheck("cpu", 200)
+    device = "cuda:0" if wp.get_cuda_device_count() > 0 else "cpu"
+    report = gradcheck(device, 200)
     names = list(report)
     best = [min(errors) for _, errors in report.values()]
     y = np.arange(len(names))
@@ -129,18 +131,36 @@ def panel_speed(ax):
     n = np.array([s for s, _ in sizes])
     t_np = np.array([time_numpy(s, k) for s, k in sizes]) * 1e6
     t_wp = np.array([time_warp(s, k, "cpu") for s, k in sizes]) * 1e6
-    for times, name, colour in [(t_np, "NumPy", SERIES[0]), (t_wp, "Warp, CPU", SERIES[1])]:
+    series = [(t_np, "NumPy", SERIES[0]), (t_wp, "Warp, CPU", SERIES[1])]
+
+    has_cuda = wp.get_cuda_device_count() > 0
+    t_gpu = None
+    if has_cuda:
+        t_gpu = np.array([time_warp(s, k, "cuda:0") for s, k in sizes]) * 1e6
+        gpu_name = wp.get_device("cuda:0").name.replace("NVIDIA GeForce ", "")
+        series.append((t_gpu, f"Warp, {gpu_name}", SERIES[2]))
+
+    for times, name, colour in series:
         ax.loglog(n, times, "-o", color=colour, linewidth=2, markersize=6,
                   markeredgecolor="white", markeredgewidth=1, label=name)
     label_end(ax, n[-1], t_np[-1], f"{t_np[-1] / 1e3:.0f} ms", dx=6)
     label_end(ax, n[-1], t_wp[-1], f"{t_wp[-1] / 1e3:.1f} ms", dx=6)
-    ax.text(0.03, 0.95, f"{t_np[-1] / t_wp[-1]:.0f}× faster at 1M particles\n"
-            "(GPU: to be measured on RTX 5070)", transform=ax.transAxes, va="top",
-            color=INK, fontsize=9)
+    if has_cuda:
+        label_end(ax, n[-1], t_gpu[-1], f"{t_gpu[-1] / 1e3:.2f} ms", dx=6)
+        ax.text(0.03, 0.95,
+                f"GPU vs NumPy: {t_np[-2] / t_gpu[-2]:.0f}× at 100k, {t_np[-1] / t_gpu[-1]:.0f}× at 1M\n"
+                "(N ≤ 1k is CPU launch-bound)",
+                transform=ax.transAxes, va="top", color=INK, fontsize=9)
+        speedup = t_np[-1] / t_gpu[-1]
+    else:
+        ax.text(0.03, 0.95, f"{t_np[-1] / t_wp[-1]:.0f}× faster at 1M particles (CPU)",
+                transform=ax.transAxes, va="top", color=INK, fontsize=9)
+        speedup = t_np[-1] / t_wp[-1]
+
     ax.legend(frameon=False, fontsize=9, labelcolor=INK, loc="lower right")
-    ax.set_xlim(5, 1e7)
+    ax.set_xlim(5, 2e7)
     style(ax, "e  Time per step (float64)", "particles", "µs per step")
-    return t_np[-1] / t_wp[-1]
+    return speedup
 
 
 def panel_sysid(ax):
@@ -172,14 +192,15 @@ def main():
     worst_grad = panel_gradients(axes[1, 0])
     speedup = panel_speed(axes[1, 1])
     worst_k = panel_sysid(axes[1, 2])
-    fig.suptitle("diffphys: a float64 mass–spring simulator, ported to NVIDIA Warp and made "
+    fig.suptitle("diffphys: a float64 mass–spring simulator, ported to NVIDIA Warp/CUDA and made "
                  "differentiable", color=INK, fontsize=14, fontweight="bold", x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.97), h_pad=2.5, w_pad=2.5)
     out = Path("figures/overview.png")
     out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=150, bbox_inches="tight", facecolor="white")
+    label = "GPU" if wp.get_cuda_device_count() > 0 else "CPU"
     print(f"Warp vs NumPy max |dv|: {dv:.1e}; worst gradient error: {worst_grad:.1e}; "
-          f"Warp CPU speed-up at 1M: {speedup:.1f}x; worst stiffness error: {worst_k:.2f}%")
+          f"Warp {label} speed-up at 1M: {speedup:.1f}x; worst stiffness error: {worst_k:.2f}%")
     print(f"saved {out}")
 
 

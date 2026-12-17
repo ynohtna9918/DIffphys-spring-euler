@@ -7,3 +7,6 @@ bin/
 lib/
 include/
 pyvenv.cfg
+
+# Local notes
+Guides/
