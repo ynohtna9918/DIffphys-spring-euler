@@ -55,6 +55,12 @@ def squared_error(x: wp.array(dtype=wp.vec3d), target: wp.array(dtype=wp.vec3d),
     d = x[i] - target[i]
     wp.atomic_add(loss, 0, scale * wp.dot(d, d))
 
+@wp.kernel
+def trajectory_mse_2d(x: wp.array2d(dtype=wp.vec3d), target: wp.array2d(dtype=wp.vec3d),
+                  scale: wp.float64, loss: wp.array(dtype=wp.float64)):
+    t, i = wp.tid()
+    diff = x[t, i] - target[t, i]
+    wp.atomic_add(loss, 0, scale * wp.dot(diff, diff))
 
 class WarpModel:
     """The parts of a SpringSystem that stay fixed during a rollout, copied to one device.
@@ -122,28 +128,28 @@ def simulate_warp(sys: SpringSystem, dt: float, steps: int, device=None):
     return xs_np, vs_np, energies
 
 
-# ---------------------------------------------------------------- gradients
-
-
-def rollout(model: WarpModel, x0, v0, dt: float, steps: int):
+def rollout_2d(model: WarpModel, x0, v0, dt: float, steps: int):
     """Differentiable rollout: lists of steps+1 position and velocity arrays.
 
-    Every step writes NEW arrays (x, v and F), so nothing the tape needs for the
-    backward pass is ever overwritten. xs[0] and vs[0] are x0 and v0 themselves,
-    so their gradients land in x0.grad and v0.grad.
+    Initially, I intialized the wp.zeros three times per iteration, which causes
+    millions of allocations. Now I made only 3 times of allocations.
     """
     grad = x0.requires_grad or v0.requires_grad or model.k_s.requires_grad
 
-    def new():
-        return wp.zeros(model.N, dtype=wp.vec3d, device=model.device, requires_grad=grad)
+    F = wp.zeros((steps, model.N), dtype=wp.vec3d, device=model.device, requires_grad=grad)
+    x = wp.zeros((steps + 1, model.N), dtype=wp.vec3d, device=model.device, requires_grad=grad)
+    v = wp.zeros((steps + 1, model.N), dtype=wp.vec3d, device=model.device, requires_grad=grad)
 
-    xs, vs = [x0], [v0]
+    wp.copy(x[0], x0)
+    wp.copy(v[0], v0)
+    
     for t in range(steps):
-        F, x, v = new(), new(), new()
-        step_semi_implicit_warp(model, xs[t], vs[t], F, dt, x, v)
-        xs.append(x)
-        vs.append(v)
-    return xs, vs
+        step_semi_implicit_warp(model, x[t], v[t], F[t], dt, x[t + 1], v[t + 1])
+    return x, v
+
+def rollout(model: WarpModel, x0, v0, dt: float, steps: int):
+    x, v = rollout_2d(model, x0, v0, dt, steps)
+    return [x[t] for t in range(steps + 1)], [v[t] for t in range(steps + 1)]
 
 
 def trajectory_loss(xs, targets, loss):
@@ -151,14 +157,23 @@ def trajectory_loss(xs, targets, loss):
 
     targets: (len(xs), N, 3) numpy array or a list of wp arrays of the same length.
     """
-    T, N = len(xs), xs[0].shape[0]
-    scale = 1.0 / (T * N)
-    for x, target in zip(xs, targets):
-        if not isinstance(target, wp.array):
-            target = wp.array(target, dtype=wp.vec3d, device=x.device)
-        wp.launch(squared_error, dim=N, inputs=[x, target, scale], outputs=[loss],
-                  device=x.device)
+    if isinstance(targets, np.ndarray) or (isinstance(targets, wp.array) and targets.ndim == 2):
+        T, N = len(xs), xs[0].shape[0]
+        scale = 1.0 / (T * N)
+        if not isinstance(targets, (np.ndarray, wp.array)):
+            targets = wp.array(targets, dtype=wp.vec3d, device=xs.device)
 
+        wp.launch(trajectory_mse_2d, dim=(T, N), inputs=[xs, targets, scale], 
+                outputs=[loss], device=xs.device)
+    else:
+        T, N = len(xs), xs[0].shape[0]
+        scale = 1.0 / (T * N)
+        for t in range(T):
+            x, target = xs[t], targets[t]
+            if not isinstance(target, wp.array):
+                target = wp.array(target, dtype=wp.vec3d, device=x.device)
+            wp.launch(squared_error, dim=N, inputs=[x, target, scale], outputs=[loss], 
+                      device=x.device)
 
 def loss_and_grad(model: WarpModel, x0_np, v0_np, dt, steps, targets):
     """One forward + backward pass. Returns (loss, {name: gradient as numpy})."""
@@ -171,7 +186,7 @@ def loss_and_grad(model: WarpModel, x0_np, v0_np, dt, steps, targets):
 
     tape = wp.Tape()
     with tape:
-        xs, _ = rollout(model, x0, v0, dt, steps)
+        xs, _ = rollout_2d(model, x0, v0, dt, steps)
         trajectory_loss(xs, targets, loss)
     tape.backward(loss=loss)
 
@@ -188,6 +203,6 @@ def loss_only(model: WarpModel, x0_np, v0_np, dt, steps, targets):
     x0 = wp.array(x0_np, dtype=wp.vec3d, device=device)
     v0 = wp.array(v0_np, dtype=wp.vec3d, device=device)
     loss = wp.zeros(1, dtype=wp.float64, device=device)
-    xs, _ = rollout(model, x0, v0, dt, steps)
+    xs, _ = rollout_2d(model, x0, v0, dt, steps)
     trajectory_loss(xs, targets, loss)
     return float(loss.numpy()[0])
