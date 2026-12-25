@@ -10,3 +10,4 @@ pyvenv.cfg
 
 # Local notes
 Guides/
+.DS_Store
