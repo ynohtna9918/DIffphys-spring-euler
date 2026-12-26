@@ -70,5 +70,52 @@ class RolloutBuffers:
             if self.allocate_forces:
                 self.forces.grad.zero_()
 
-    
+    def buffer_ptrs(self) -> dict[str, int]:
+        """Return raw GPU/host memory addresses to verify zero reallocation across iterations."""
+        ptrs = {
+            "x0": int(self.x0.ptr),
+            "v0": int(self.v0.ptr),
+            "xs": int(self.xs.ptr),
+            "vs": int(self.vs.ptr),
+            "targets": int(self.targets.ptr),
+            "loss": int(self.loss.ptr),
+        }
+        if self.forces is not None:
+            ptrs["forces"] = int(self.forces.ptr)
+        return ptrs
+
+
+class PingPongBuffers:
+    def __init__(self, N, device):
+        self.device = wp.get_device(device)
+        self.N = N
+
+        '''preallocate arrays. two distinct position, velocity buffers, and one shared force buffer
+        '''
+        self.x_A = wp.zeros(self.N, dtype=wp.vec3d, device=self.device, requires_grad=False)
+        self.v_A = wp.zeros(self.N, dtype=wp.vec3d, device=self.device, requires_grad=False)
+        self.x_B = wp.zeros(self.N, dtype=wp.vec3d, device=self.device, requires_grad=False)
+        self.v_B = wp.zeros(self.N, dtype=wp.vec3d, device=self.device, requires_grad=False)
+        self.f = wp.zeros(self.N, dtype=wp.vec3d, device=self.device, requires_grad=False)
+
+        self.x_slots = (self.x_A, self.x_B)
+        self.v_slots = (self.v_A, self.v_B)
+
+    def load_initial_state(self, x0_np, v0_np):
+        '''convert initial state of np array into warp's array. no change to ptrs
+        '''
+        self.x_A.assign(np.asarray(x0_np, dtype=np.float64))
+        self.v_A.assign(np.asarray(v0_np, dtype=np.float64))
+
+    def buffer_ptrs(self) -> dict[str, int]:
+        '''Return raw memory addresses of all five buffers for pointer-stability tests.
+        '''
+        return {
+            "x_A": int(self.x_A.ptr),
+            "v_A": int(self.v_A.ptr),
+            "x_B": int(self.x_B.ptr),
+            "v_B": int(self.v_B.ptr),
+            "f": int(self.f.ptr),
+        }
+
 

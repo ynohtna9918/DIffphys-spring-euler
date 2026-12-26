@@ -11,3 +11,7 @@ pyvenv.cfg
 # Local notes
 Guides/
 .DS_Store
+
+*.nsys-rep
+*.sqlite
+profiles/

@@ -98,16 +98,16 @@ def rollout_2d(model: WarpModel, x0, v0, dt: float, steps: int, requires_grad: b
     Initially, I intialized the wp.zeros three times per iteration, which causes
     millions of allocations. Now I made only 3 times of allocations.
     """
-    grad = bool(x0.requires_grad or v0.requires_grad or model.k_s.requires_grad)
+    grad = bool(x0.requires_grad or v0.requires_grad or model.k_s.requires_grad) if requires_grad is None else bool(requires_grad)
     buf = model.get_buffers(steps=steps, requires_grad=grad)
 
-    if grad:
-        #we don't use zero grads because we may need buf.loss
-        # buf.zero_grads()
-        buf.xs.grad.zero_()
-        buf.vs.grad.zero_()
-        if buf.forces is not None:
-            buf.forces.grad.zero_()
+    # if grad:
+    #     #we don't use zero grads because we may need buf.loss
+    #     # buf.zero_grads()
+    #     buf.xs.grad.zero_()
+    #     buf.vs.grad.zero_()
+    #     if buf.forces is not None:
+    #         buf.forces.grad.zero_()
 
     wp.copy(buf.x_views[0], x0) 
     wp.copy(buf.v_views[0], v0)
